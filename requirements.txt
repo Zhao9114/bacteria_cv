@@ -1,0 +1,11 @@
+# Core (required by both scripts)
+numpy
+opencv-python
+
+# Optional: only needed for measure_bacteria.py --method cellpose
+cellpose
+
+# Optional: only needed for measure_bacteria_stardist.py
+stardist
+csbdeep
+tensorflow

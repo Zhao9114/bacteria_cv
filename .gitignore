@@ -1,0 +1,19 @@
+# Virtual environments
+stardist-env/
+venv/
+.venv/
+
+# Local sample data / generated outputs (not tracked in git)
+local_data/
+
+# Python
+__pycache__/
+*.pyc
+
+# Cellpose / StarDist model downloads & run artifacts
+*_annotated.png
+stardist_annotated.png
+
+# OS
+.DS_Store
+Thumbs.db
