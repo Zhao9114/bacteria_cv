@@ -20,9 +20,16 @@ Install (only needed for the cellpose method):
 """
 
 import argparse
+import math
 import cv2
 import numpy as np
 import time
+from contextlib import contextmanager
+
+try:
+    from tqdm import tqdm          # live progress bars (installed with cellpose)
+except ImportError:
+    tqdm = None
 
 # Number of radial rays (spokes) cast from the center to the ring.
 # 32 is the standard used by StarDist and most radial-profile cell methods.
@@ -32,10 +39,100 @@ N_RAYS = 32
 # Cellpose's closed outline outward to the rim). Set from the --measure CLI flag.
 MEASURE_METHOD = "spoke"
 
+# Ray search length. Default (False): search out to 3x the mask's radius, because
+# a Cellpose mask hugs the dark inner body and the rim lies outside it.
+# --method contrast sets this True: its ellipse mask already encloses halo + rim,
+# so each ray is clipped to where it leaves the ellipse (x RAY_MARGIN). That stops
+# rays latching onto the faint outer diffraction rings / background.
+CLIP_RAYS_TO_MASK = False
+RAY_MARGIN = 1.15
+
+
+def _ray_len(mask, cx, cy, dx, dy, default_len):
+    """How many px to sample along one ray from (cx, cy) in direction (dx, dy)."""
+    if not CLIP_RAYS_TO_MASK:
+        return default_len
+    H, W = mask.shape
+    r = 0
+    while True:
+        ix, iy = int(round(cx + dx * r)), int(round(cy + dy * r))
+        if ix < 0 or iy < 0 or ix >= W or iy >= H or mask[iy, ix] == 0:
+            break
+        r += 1
+    return max(14, int(r * RAY_MARGIN))
+
+
+def _smooth(prof, ksz):
+    """Box-smooth a ray profile. In clipped mode, pad with edge values so the
+    end of a short ray isn't dragged dark by zero padding (fake 'ring' at end)."""
+    kern = np.ones(ksz) / ksz
+    if not CLIP_RAYS_TO_MASK:
+        return np.convolve(prof, kern, mode="same")
+    pad = ksz // 2
+    padded = np.pad(prof, (pad, ksz - 1 - pad), mode="edge")
+    return np.convolve(padded, kern, mode="valid")
+
+
 _T0 = time.time()
 def log(msg):
     """Timestamped progress line so a slow CPU run never looks like a hang."""
-    print(f"[{time.time() - _T0:6.1f}s] {msg}", flush=True)
+    line = f"[{time.time() - _T0:6.1f}s] {msg}"
+    if tqdm is not None:
+        tqdm.write(line)           # prints above any active bar instead of breaking it
+    else:
+        print(line, flush=True)
+
+
+@contextmanager
+def cellpose_progress(batch_size=8):
+    """
+    Live progress bar while Cellpose runs.
+
+    Cellpose has no epochs at inference time. It cuts the image into 256px
+    tiles and pushes them through the network in batches of `batch_size`.
+    That batch loop is the slow part on CPU, so we hook two Cellpose internals
+    for the duration of the call:
+      - transforms.make_tiles -> learn how many tiles there are (sets bar total)
+      - core._forward         -> tick the bar once per batch
+    and log when the post-network mask computation starts.
+    Everything is restored afterwards, so Cellpose itself is unchanged.
+    """
+    if tqdm is None:
+        yield
+        return
+    from cellpose import core, transforms, models
+
+    orig_tiles = transforms.make_tiles
+    orig_fwd = core._forward
+    orig_masks = models.dynamics.resize_and_compute_masks
+    bar = tqdm(desc="cellpose network", unit="batch", dynamic_ncols=True)
+
+    def make_tiles(*a, **k):
+        out = orig_tiles(*a, **k)
+        ny, nx = out[0].shape[:2]                     # IMG is (ny, nx, chan, ly, lx)
+        bar.total = (bar.total or 0) + math.ceil(ny * nx / batch_size)
+        bar.set_postfix_str(f"{ny * nx} tiles")
+        bar.refresh()
+        return out
+
+    def forward(*a, **k):
+        out = orig_fwd(*a, **k)
+        bar.update(1)
+        return out
+
+    def compute_masks(*a, **k):
+        bar.close()
+        log("network done. computing masks from flows (can take a while on CPU)...")
+        return orig_masks(*a, **k)
+
+    transforms.make_tiles, core._forward = make_tiles, forward
+    models.dynamics.resize_and_compute_masks = compute_masks
+    try:
+        yield
+    finally:
+        transforms.make_tiles, core._forward = orig_tiles, orig_fwd
+        models.dynamics.resize_and_compute_masks = orig_masks
+        bar.close()
 
 
 # ----------------------------------------------------------------------
@@ -77,7 +174,7 @@ def measure_inner_to_outer(gray, mask):
         theta = 2 * np.pi * k / N_RAYS
         dx, dy = np.cos(theta), np.sin(theta)
         prof, xs, ys = [], [], []
-        for r in range(0, search_r):
+        for r in range(0, _ray_len(mask, cx, cy, dx, dy, search_r)):
             ix, iy = int(round(cx + dx * r)), int(round(cy + dy * r))
             if ix < 0 or iy < 0 or ix >= W or iy >= H:
                 break
@@ -86,7 +183,7 @@ def measure_inner_to_outer(gray, mask):
             continue
         prof = np.array(prof)
         ksz = max(3, len(prof) // 8)
-        sm = np.convolve(prof, np.ones(ksz) / ksz, mode="same")
+        sm = _smooth(prof, ksz)
 
         # halo peak splits inner (before) from outer (after)
         peak = int(np.argmax(sm))
@@ -279,7 +376,7 @@ def measure_center_to_ring(gray, mask):
         dx, dy = np.cos(theta), np.sin(theta)
 
         prof, xs, ys = [], [], []
-        for r in range(0, search_r):
+        for r in range(0, _ray_len(mask, cx, cy, dx, dy, search_r)):
             px, py = cx + dx * r, cy + dy * r
             ix, iy = int(round(px)), int(round(py))
             if ix < 0 or iy < 0 or ix >= W or iy >= H:
@@ -292,8 +389,7 @@ def measure_center_to_ring(gray, mask):
         # Smooth the profile so the outer ring (a BAND) wins over single noise
         # pixels. Without this, argmin grabs the darkest speck in the background.
         ksize = max(3, len(prof) // 8)
-        kern = np.ones(ksize) / ksize
-        sm = np.convolve(prof, kern, mode="same")
+        sm = _smooth(prof, ksize)
 
         # Bright halo = brightest smoothed point; splits inner from outer.
         peak = int(np.argmax(sm))
@@ -468,8 +564,27 @@ def preprocess_for_detection(img_bgr, denoise=None):
     return clahe.apply(flat)
 
 
+def _want_gpu(device):
+    """'auto' -> use CUDA if PyTorch can see a GPU; 'gpu' -> force; 'cpu' -> never."""
+    if device == "cpu":
+        return False
+    try:
+        import torch
+        ok = torch.cuda.is_available()
+    except ImportError:
+        ok = False
+    if ok:
+        import torch
+        log(f"using GPU: {torch.cuda.get_device_name(0)}")
+    elif device == "gpu":
+        log("WARNING: --device gpu requested but PyTorch sees no CUDA GPU; using CPU")
+    else:
+        log("no CUDA GPU visible to PyTorch; using CPU")
+    return ok
+
+
 def run_cellpose(img_bgr, gray, diameter=None, save_masks=None, load_masks=None,
-                 denoise=None):
+                 denoise=None, device="auto", cellprob=0.0, flow=0.4):
     """
     Detection via Cellpose (pretrained). Targets Cellpose v4 / Cellpose-SAM
     (the current version: models.CellposeModel, no `channels` arg, channel-order
@@ -505,21 +620,24 @@ def run_cellpose(img_bgr, gray, diameter=None, save_masks=None, load_masks=None,
     # --- Cellpose v4 / SAM: CellposeModel, no model_type, no channels ---
     if hasattr(models, "CellposeModel"):
         log("loading CellposeModel (first run loads 1.15GB into memory)...")
-        model = models.CellposeModel(gpu=False)
-        log("model loaded. running inference on CPU (this is the slow part)...")
-        out = model.eval(
-            stack,
-            diameter=diameter,
-            flow_threshold=0.4,
-            cellprob_threshold=0.0,
-            normalize={"tile_norm_blocksize": 100},   # handles uneven illumination
-        )
+        use_gpu = _want_gpu(device)
+        model = models.CellposeModel(gpu=use_gpu)
+        log(f"model loaded. running inference on {'GPU' if use_gpu else 'CPU'}...")
+        with cellpose_progress(batch_size=8):
+            out = model.eval(
+                stack,
+                batch_size=8,
+                diameter=diameter,
+                flow_threshold=flow,
+                cellprob_threshold=cellprob,
+                normalize={"tile_norm_blocksize": 100},   # handles uneven illumination
+            )
         masks = out[0]        # eval returns (masks, flows, styles[, diams]) — masks is first
         log("inference done.")
 
     # --- Older v2/v3 fallback ---
     if masks is None and hasattr(models, "Cellpose"):
-        model = models.Cellpose(gpu=False, model_type="cyto3")
+        model = models.Cellpose(gpu=_want_gpu(device), model_type="cyto3")
         out = model.eval(stack, diameter=diameter, channels=[0, 0])
         masks = out[0]
 
@@ -547,7 +665,10 @@ def _measure_all(masks, proc):
     """Feed each Cellpose mask label to the chosen measurement."""
     results = []
     n = int(masks.max())
-    for label in range(1, n + 1):
+    labels = range(1, n + 1)
+    if tqdm is not None and n:
+        labels = tqdm(labels, desc="measuring cells", unit="cell", dynamic_ncols=True)
+    for label in labels:
         cell = (masks == label).astype(np.uint8) * 255
         if cv2.countNonZero(cell) < 200:        # drop tiny specks
             continue
@@ -610,6 +731,60 @@ def run_opencv(img_bgr, gray):
 
 
 # ----------------------------------------------------------------------
+# METHOD C: local-contrast detection (no model, handles uneven lighting)
+# ----------------------------------------------------------------------
+def run_contrast(img_bgr, denoise=None, min_area=300, max_aspect=3.0):
+    """
+    For footage with a strong illumination gradient (e.g. green glare fading to
+    grey), where a global Otsu threshold (run_opencv) finds nothing.
+
+      1) flatten illumination + CLAHE (same preprocessing Cellpose gets),
+      2) per pixel, how far it deviates from its local background
+         (|small blur - big blur|). A cell's bright halo + dark core both
+         deviate strongly; flat background doesn't,
+      3) Otsu on that deviation map -> candidate blobs,
+      4) fit an ellipse to each blob and use the filled ellipse as the mask
+         (cells here are ovals; the raw blob outline is ragged).
+    Measurement is unchanged: each mask goes to the chosen --measure method.
+    """
+    proc = preprocess_for_detection(img_bgr, denoise=denoise)
+    small = cv2.GaussianBlur(proc, (0, 0), 3)
+    background = cv2.GaussianBlur(proc, (0, 0), 25)
+    dev = cv2.absdiff(small, background)
+    _, th = cv2.threshold(dev, 0, 255, cv2.THRESH_BINARY + cv2.THRESH_OTSU)
+    th = cv2.morphologyEx(th, cv2.MORPH_CLOSE, np.ones((9, 9), np.uint8))
+
+    cnts, _ = cv2.findContours(th, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_NONE)
+    H, W = proc.shape
+    cands = []
+    for c in cnts:
+        area = cv2.contourArea(c)
+        if area < min_area or area > 0.25 * H * W or len(c) < 5:
+            continue
+        x, y, bw, bh = cv2.boundingRect(c)
+        if x <= 1 or y <= 1 or x + bw >= W - 1 or y + bh >= H - 1:
+            continue                                   # touches the frame edge
+        ellipse = cv2.fitEllipse(c)
+        (_, _), (MA, ma), _ = ellipse
+        if max(MA, ma) / max(1.0, min(MA, ma)) > max_aspect:
+            continue                                   # streaks / glare edges
+        cands.append(ellipse)
+
+    log(f"contrast: {len(cands)} candidate blob(s) with area >= {min_area}px")
+    results = []
+    it = cands
+    if tqdm is not None and cands:
+        it = tqdm(cands, desc="measuring cells", unit="cell", dynamic_ncols=True)
+    for ellipse in it:
+        cell = np.zeros(proc.shape, np.uint8)
+        cv2.ellipse(cell, ellipse, 255, -1)
+        m = _measure_one(proc, cell)
+        if m:
+            results.append(m)
+    return results
+
+
+# ----------------------------------------------------------------------
 # Helper: split a multi-panel collage into individual panels.
 # The image you were given is a collage of separate microscope shots on a
 # white background. Detection works best PER PANEL, not on the whole collage.
@@ -639,7 +814,25 @@ def split_panels(img_bgr, min_frac=0.03):
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("image")
-    ap.add_argument("--method", choices=["cellpose", "opencv"], default="opencv")
+    ap.add_argument("--method", choices=["cellpose", "opencv", "contrast"], default="opencv",
+                    help="'contrast' = local-contrast detection, no model; use it "
+                         "when lighting is very uneven and the others find nothing.")
+    ap.add_argument("--cellprob", type=float, default=0.0,
+                    help="[cellpose] detection threshold. Lower (e.g. -2 to -4) "
+                         "finds fainter cells; higher is stricter.")
+    ap.add_argument("--flow", type=float, default=0.4,
+                    help="[cellpose] flow error threshold. Higher (e.g. 0.8) keeps "
+                         "irregular/faint cells that the default 0.4 rejects.")
+    ap.add_argument("--ray-margin", type=float, default=None,
+                    help="Stop each measurement ray at (distance to mask edge) x this. "
+                         "Cellpose masks hug the dark core, so ~2.0 reaches the outer "
+                         "ring without running into faint rings beyond it. "
+                         "Default: off for cellpose/opencv (3x radius), 1.15 for contrast.")
+    ap.add_argument("--device", choices=["auto", "gpu", "cpu"], default="auto",
+                    help="[cellpose] 'auto' uses your NVIDIA GPU if PyTorch sees it.")
+    ap.add_argument("--min-area", type=float, default=300,
+                    help="[contrast] ignore blobs smaller than this many px "
+                         "(raise to e.g. 3000 to keep only the big cells).")
     ap.add_argument("--split", action="store_true",
                     help="Treat the input as a multi-panel collage and process each panel.")
     ap.add_argument("--diameter", type=float, default=None,
@@ -662,8 +855,11 @@ def main():
     ap.add_argument("--out", default="bacteria_annotated.png")
     args = ap.parse_args()
 
-    global MEASURE_METHOD
+    global MEASURE_METHOD, CLIP_RAYS_TO_MASK, RAY_MARGIN
     MEASURE_METHOD = args.measure
+    CLIP_RAYS_TO_MASK = (args.method == "contrast") or args.ray_margin is not None
+    if args.ray_margin is not None:
+        RAY_MARGIN = args.ray_margin
 
     img = cv2.imread(args.image)
     if img is None:
@@ -671,12 +867,17 @@ def main():
 
     def analyze(im):
         gr = cv2.cvtColor(im, cv2.COLOR_BGR2GRAY)
+        if args.method == "contrast":
+            return run_contrast(im, denoise=args.denoise, min_area=args.min_area)
         if args.method == "cellpose":
             try:
                 return run_cellpose(im, gr, diameter=args.diameter,
                                     save_masks=args.save_masks,
                                     load_masks=args.load_masks,
-                                    denoise=args.denoise)
+                                    denoise=args.denoise,
+                                    device=args.device,
+                                    cellprob=args.cellprob,
+                                    flow=args.flow)
             except Exception as e:
                 import traceback
                 print(f"[cellpose failed: {e}]")
